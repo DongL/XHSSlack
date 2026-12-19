@@ -7,12 +7,89 @@ import threading
 import time
 from dataclasses import dataclass, field
 
-HELP = ("在频道里输入 @xhs 搜索 大宁周末市集，或 @xhs 最新 CRWV。\n"
-        "在该搜索的同一条讨论串中回复 @xhs 详情 1 或 @xhs 评论 1。\n"
-        "每次最多显示 5 篇笔记，编号 10 分钟内有效。@xhs 状态 可检查登录。")
+HELP = ("想看最新消息，可以说「@xhs 看下 CRWV 的最新动态」或「@xhs 最新 CRWV」。\n"
+        "综合搜索可以说「@xhs 帮我搜一下大宁周末市集」或「@xhs 搜索 大宁周末市集」。\n"
+        "在同一讨论串回复「@xhs 看看第一篇的评论」或「@xhs 详情 2」。\n"
+        "每次最多显示 5 篇，编号 10 分钟内有效。@xhs 状态 可检查登录。")
 MAX_NOTES = 5
 MAX_COMMENTS = 5
 TTL = 600
+
+
+_REQUEST = re.compile(
+    r"^(?:我?想)?(?:看一看|看看|看一下|看下|查看|查一查|查查|查一下|查下|查询(?:一下)?|"
+    r"搜一搜|搜搜|搜(?:索)?(?:一下|下)?|找找|找一下|找下|了解一下|打开)"
+    r"|^我?想(?:知道|了解|看)"
+)
+_RECENT = r"(?:最新|最近|近期|这几天|今天)"
+_NEWS = r"(?:动态|消息|新闻|资讯|进展|动向|情况|变化|讨论|笔记|帖子|更新|动静|走势)"
+_QUESTION = r"(?:有(?:没有)?(?:些什么|什么|哪些|啥)?)"
+_UPDATE = (
+    rf"(?:{_QUESTION} *)?(?:(?:(?:最新|新)的? *)?{_NEWS}(?:怎么样了?|如何)?"
+    r"|怎么样了?|如何|怎么了|都?在讨论什么)"
+)
+_LATEST_END = re.compile(
+    rf"(?:的 *)?(?:{_RECENT} *(?:的 *)?{_UPDATE}"
+    rf"|{_QUESTION} *(?:新|最新)的? *{_NEWS}|近况)$"
+)
+_ORDINAL = re.compile(
+    r"(?:第 *)?([0-9]{1,3}|[一二两三四五六七八九十]) *(?:篇|条|个|号) *(?:笔记 *)?(?:的 *)?"
+    r"(评论区?|详情|正文|内容|原文)?(?:怎么样)?"
+)
+
+
+def normalize_command(cmd):
+    """Map common Chinese requests to the same read-only commands as explicit input."""
+    # Explicit search terms are literal, including punctuation, spacing and case.
+    if re.match(r"^(?:搜索|搜|最新)\s", cmd) or len(cmd) > 256 or "\n" in cmd or "\r" in cmd:
+        return cmd
+    text = " ".join(cmd.split()).rstrip("。！？!?，,～~ ")
+    text = re.sub(r"^(?:麻烦你?|请问|请你?|你?(?:能不能|能否|能(?= *帮)|可以))? *"
+                  r"(?:帮我|帮忙|给我|替我)? *", "", text)
+    text = re.sub(r"(?:谢谢你?|可以吗|好吗|[吗呢吧呀])$", "", text).rstrip("，, ")
+    text = re.sub(r"^在小红书上? *", "", text)
+    request = _REQUEST.match(text)
+    if request:
+        text = text[request.end():].lstrip(" ：:")
+
+    if re.fullmatch(r"(?:我|小红书)?(?:状态|登录状态|(?:是否)?已?登录了?)", text):
+        return "状态"
+    if text in ("帮助", "怎么用", "用法"):
+        return "帮助"
+    choice = _ORDINAL.fullmatch(text)
+    if choice:
+        number = choice[1].replace("两", "二")
+        if not number.isascii():
+            number = str("一二三四五六七八九十".index(number) + 1)
+        action = "评论" if (choice[2] or "").startswith("评论") else "详情"
+        return f"{action} {number}"
+    if re.fullmatch(r"(?:详情|评论) *[0-9]{1,3}", text):
+        return text
+
+    if re.match(r"^(?:第 *[0-9一二两三四五六七八九十]|评论|详情|正文|原文)", text):
+        return "帮助"
+
+    text = re.sub(r"^(?:小红书上 *)?(?:(?:有没有 *)?关于 *)?", "", text)
+    recent = re.match(rf"^{_RECENT} *(?:的 *)?", text)
+    if recent:
+        text = re.sub(r"^(?:有没有 *)?关于 *", "", text[recent.end():])
+        # A time word alone ("最近我…") is not enough to infer a search.
+        text, matched = re.subn(rf"(?:的 *)?{_UPDATE}$", "", text)
+        if not (request or matched or recent[0].startswith("最新")):
+            return "帮助"
+    ending = _LATEST_END.search(text)
+    if ending:
+        text = text[:ending.start()]
+    if not (recent or ending or request):
+        return cmd
+    topic = text.strip(" “”「」\"‘’")
+    if not topic or re.fullmatch(rf"{_QUESTION}|{_RECENT}", topic):
+        return "帮助"
+    if re.match(r"^(?:我?不(?:要|用|想)|别|取消|停止|发帖|发一?篇|发布|点赞|收藏|转发|关注|私信|删除|回复)", topic):
+        return "帮助"
+    if re.fullmatch(r"\$?[a-zA-Z]{1,5}(?:\.[a-zA-Z])?", topic):
+        topic = topic.lstrip("$").upper()
+    return ("最新 " if recent or ending else "搜索 ") + topic
 
 
 class Notice(Exception):
@@ -169,19 +246,21 @@ class Bridge:
             self.busy.release()
 
     def execute(self, key, cmd):
+        cmd = normalize_command(cmd)
         if cmd == "状态":
             return "小红书已登录。" if self.api.status() else "小红书未登录，请在 Mac 上停止并重新启动，扫码确认。"
         search = re.fullmatch(r"(搜索|搜|最新)\s+(.+)", cmd)
         if search:
             query = search[2].strip()
-            if len(query) > 80 or re.search(r"https?://|<[@#!]|xsec_token|xapp-|xox[baprs]-", query, re.I):
+            if len(query) > 80 or re.search(r"https?://|<[^>]+>|<[#!]|@|xsec_?token|xapp-|xox[baprs]-", query, re.I):
                 return "请只输入 1 至 80 个字符的搜索词，勿粘贴链接、账号或令牌。"
             self.results.pop(key, None)
             notes = notes_from(self.api.search(query, search[1] == "最新"))
             if not notes:
                 return "本次没有取得可读笔记。请检查关键词或用 @xhs 状态 确认登录。"
             self.results[key] = (self.clock() + TTL, notes)
-            heading = "本次返回的笔记" if search[1] != "最新" else "按最新排序请求的笔记"
+            order = "最新" if search[1] == "最新" else "综合"
+            heading = f"「{query}」的搜索结果（{order}排序）"
             lines = [heading] + [f"{i}. {n.label}" for i, n in enumerate(notes, 1)]
             lines.append("10 分钟内在此讨论串回复 @xhs 详情 1 或 @xhs 评论 1。")
             return "\n\n".join(lines)

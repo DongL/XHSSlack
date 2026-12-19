@@ -33,6 +33,60 @@ class TestBot(unittest.TestCase):
         self.assertIn("大约半小时", self.send("评论 1", 2)[1])
         self.assertIn("地铁站", self.send("详情 2", 3)[1])
 
+    def test_chinese_search_requests(self):
+        cases = [
+            ("看下crwv的最新动态", "CRWV", True),
+            ("帮我看看 NVDA 最近有什么消息？", "NVDA", True),
+            ("请帮我查一下特斯拉的最新消息", "特斯拉", True),
+            ("CRWV最近怎么样", "CRWV", True),
+            ("我想看看 $crwv 的最新动态，谢谢！", "CRWV", True),
+            ("最近关于小米 SU7 的消息", "小米 SU7", True),
+            ("能源最近有啥新动态", "能源", True),
+            ("你能帮我查一下CRWV最近有什么新闻吗？", "CRWV", True),
+            ("帮我在小红书上搜 CRWV", "CRWV", False),
+            ("帮我搜一下大宁周末市集", "大宁周末市集", False),
+            ("看下crwv的最新动态\n*Sent using* <@UAPP001>", "CRWV", True),
+            ("搜索 特斯拉的最新消息", "特斯拉的最新消息", False),
+            ("搜 大宁周末", "大宁周末", False),
+            ("最新 crwv", "crwv", True),
+        ]
+        for i, (cmd, keyword, latest) in enumerate(cases, 1):
+            with (self.subTest(cmd=cmd),
+                  patch.object(self.bot.api, "search", wraps=self.bot.api.search) as search):
+                _, reply = self.send(cmd, i)
+                search.assert_called_once_with(keyword, latest)
+                self.assertIn(f"「{keyword}」", reply)
+                self.assertIn("最新排序" if latest else "综合排序", reply)
+                self.assertIn("书店", reply)
+
+    def test_chinese_thread_followups(self):
+        self.send("看下crwv的最新动态")
+        with patch.object(self.bot.api, "detail", wraps=self.bot.api.detail) as detail:
+            self.assertIn("原搜索", self.send("看看第一篇的评论", 2, thread_ts="other")[1])
+            detail.assert_not_called()
+            _, comments = self.send("看看第一篇的评论", 3)
+            self.assertIn("大约半小时", comments)
+            self.assertNotIn("地铁站", comments)
+            self.assertIn("地铁站", self.send("第二篇的详情", 4)[1])
+            self.assertIn("大约半小时", self.send("看下第1条笔记的评论", 5)[1])
+            self.assertEqual([c.args[0].ident for c in detail.call_args_list],
+                             ["sample-1", "sample-2", "sample-1"])
+
+    def test_chinese_requests_do_not_forward_unsafe_or_unrelated_text(self):
+        self.bot.api = Mock(wraps=FakeAPI())
+        cases = ["看下https://example.com的最新动态", "帮我搜一下<@UOTHER1>",
+                 "帮我看看xapp-secret的最新消息", "帮我查一下" + "字" * 81,
+                 "看下xsecToken=secret的最新动态", "看看<mailto:test@example.org|test>",
+                 "帮我查一下<tel:123456|电话>", "帮我发布CRWV的最新消息",
+                 "不要搜 CRWV 的最新消息", "别再看crwv的最新动态", "最近我不想看这些了",
+                 "最近我不想看CRWV最新动态", "看看有没有新消息", "帮我看看评论",
+                 "看看最新消息", "帮我发一篇笔记", "你好，谢谢！"]
+        for i, cmd in enumerate(cases, 1):
+            with self.subTest(cmd=cmd):
+                self.bot.api.reset_mock()
+                self.assertTrue(self.send(cmd, i)[1])
+                self.assertEqual(self.bot.api.mock_calls, [])
+
     def test_acl(self):
         for changes in [{"user": "OTHER"}, {"channel": "OTHER"}, {"bot_id": "B"},
                         {"type": "message"}, {"text": "<@OTHER> 搜索 大宁"}, {"subtype": "edited"}]:
@@ -173,7 +227,8 @@ class TestBot(unittest.TestCase):
                                   req_args={}, data=data, headers={}, status_code=200)
         with patch.object(WebClient, "api_call", side_effect=offline):
             app = make_app(CFG, FakeAPI(), preview=preview)
-            for num, command in enumerate(["搜索 大宁", "评论 1"], 1):
+            commands = ["搜索 大宁", "评论 1"] if preview else ["看下crwv的最新动态", "看看第一篇的评论"]
+            for num, command in enumerate(commands, 1):
                 event = mention(command, num)
                 if num == 1:
                     event.pop("thread_ts")
@@ -183,6 +238,7 @@ class TestBot(unittest.TestCase):
                 resp = app.dispatch(BoltRequest(mode="socket_mode", body=payload))
                 self.assertEqual(resp.status, 200)
                 self.assertTrue(done.wait(3))
+        self.assertIn("大宁" if preview else "「CRWV」的搜索结果（最新排序）", captured[0]["text"])
         self.assertIn("大约半小时", captured[-1]["text"])
         for out in captured:
             self.assertEqual("模拟数据" in out["text"], preview)
